@@ -610,6 +610,8 @@ details.orig>summary{font-weight:500;font-size:.86rem;color:var(--muted)}
 .qbtn[aria-expanded="true"]{background:var(--lapis-soft);border-color:var(--lapis)}
 .phelp{border:1px solid var(--line);border-radius:10px;background:var(--key);padding:6px 12px;margin:0 0 8px;font-size:.86rem;line-height:1.4}
 .phelp p{margin:6px 0}
+.phelp .diagrow{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.phelp .diagrow button{min-height:44px}
 .phint{margin:8px 0 0;font-size:.86rem}
 .photoin{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px}
 .photoin input{position:absolute;width:1px;height:1px;opacity:0;pointer-events:none}
@@ -4398,6 +4400,8 @@ async function loadOCR() {
   /* P3 F: nærbilleder - tegnfinderen finjusteret til store, blege tegn (det_close.json + det_close.bin) bruges på de mindre udgaver af
      billedet, når første gennemløb finder få tegn. Mangler den, kører de mindre udgaver med den almindelige tegnfinder. */
   try { const cj = await (await fetch(new URL('det_close.json', base))).json(); await mod.loadCloseDetector({ json: cj, bin: await fetchWeights(base, cj.weights_file, cj.total_bytes) }); } catch (e) { /* uden nærbilledfinder */ }
+  /* P3 L: trinnet for store tegn beholder den tidligere nærbilledfinder (det_big.json + det_big.bin); de mindre udgaver bruger den nye. */
+  if (mod.loadBigDetector) try { const bj = await (await fetch(new URL('det_big.json', base))).json(); await mod.loadBigDetector({ json: bj, bin: await fetchWeights(base, bj.weights_file, bj.total_bytes) }); } catch (e) { /* store tegn med det_close */ }
   /* P3 J: læseren (reader.json + reader.bin) - en anden genkender, trænet også på rigtige fotos, læser de færdige tegn; model.json
      træffer stadig alle valg om, hvor tegnene er. Mangler den, læser model.json også tegnene (som før). */
   if (mod.loadReader) try { const rj = await (await fetch(new URL('reader.json', base))).json(); await mod.loadReader({ json: rj, bin: await fetchWeights(base, rj.weights_file, rj.total_bytes) }); } catch (e) { /* uden læser */ }
@@ -4462,13 +4466,44 @@ function scanReorder(sc, want) {
    pixel for pixel (ingen omsampling); uden rect læses hele fotoet. opts.prev = aflæsningen, en ny ramme erstatter ("Adjust frame"):
    Undo giver den tilbage. opts.F = rammetrinnet, Cancel vender tilbage til. */
 let photoURL = null, GREYS = [];
+/* P3 K4: the photo is decoded as the browser's colour-managed sRGB pixels with its own orientation and no premultiplied alpha, into
+   a 2d canvas in sRGB; a photo more than twice the 1600 px canvas is resized with the high-quality filter (or halved step by step
+   where that filter is missing). What the phone handed over is kept for "Copy diagnostics". */
+async function decodeBitmap(blob) {
+  try { return [await createImageBitmap(blob, { imageOrientation: 'from-image', colorSpaceConversion: 'default', premultiplyAlpha: 'none' }), 'options']; }
+  catch (e) { return [await createImageBitmap(blob), 'plain']; }
+}
+function ctx2d(cv) {
+  let cx = null; try { cx = cv.getContext('2d', { willReadFrequently: true, colorSpace: 'srgb' }); } catch (e) { cx = null; }
+  return cx || cv.getContext('2d', { willReadFrequently: true });
+}
 async function photoCanvas(blob) {
-  const bmp = await createImageBitmap(blob), k = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
-  const W = Math.max(1, Math.round(bmp.width * k)), H = Math.max(1, Math.round(bmp.height * k));
+  const [bmp0, how] = await decodeBitmap(blob), k = Math.min(1, 1600 / Math.max(bmp0.width, bmp0.height));
+  const W = Math.max(1, Math.round(bmp0.width * k)), H = Math.max(1, Math.round(bmp0.height * k));
+  let src = bmp0, resize = 'draw';
+  if (k < 0.5) {
+    try { src = await createImageBitmap(bmp0, { resizeWidth: W, resizeHeight: H, resizeQuality: 'high' }); resize = 'high'; }
+    catch (e) {      /* halve step by step down to at most twice the canvas */
+      let w = bmp0.width, h = bmp0.height; resize = 'halving';
+      while (w > 2 * W && h > 2 * H) { const nw = Math.max(W, Math.round(w / 2)), nh = Math.max(H, Math.round(h / 2)), c2 = document.createElement('canvas'); c2.width = nw; c2.height = nh;
+        const x2 = c2.getContext('2d'); x2.imageSmoothingEnabled = true; x2.imageSmoothingQuality = 'high'; x2.drawImage(src, 0, 0, nw, nh); src = c2; w = nw; h = nh; }
+    }
+  }
   const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
-  const cx = cv.getContext('2d', { willReadFrequently: true }); cx.fillStyle = '#fff'; cx.fillRect(0, 0, W, H); cx.drawImage(bmp, 0, 0, W, H);
-  if (bmp.close) bmp.close();
-  return { cv, cx, W, H };
+  const cx = ctx2d(cv); cx.fillStyle = '#fff'; cx.fillRect(0, 0, W, H);
+  if (resize !== 'draw') { cx.imageSmoothingEnabled = true; cx.imageSmoothingQuality = 'high'; }
+  cx.drawImage(src, 0, 0, W, H);
+  if (src !== bmp0 && src.close) src.close();
+  if (bmp0.close) bmp0.close();
+  let cs = 'srgb'; try { cs = (cx.getContextAttributes && cx.getContextAttributes().colorSpace) || 'srgb'; } catch (e) { /* older browsers */ }
+  return { cv, cx, W, H, diag: { type: blob && blob.type || '', bytes: blob && blob.size || 0, decoded: [bmp0.width, bmp0.height], canvas: [W, H], decode: how, resize, colorSpace: cs } };
+}
+/* P3 K4: what the app got from the photo, for "Copy diagnostics": grey quantiles 1/50/99 and the mean colour of the pixels read */
+function pixelStats(img) {
+  const d = img.data, n = img.width * img.height, hist = new Float64Array(256), m = [0, 0, 0]; let k = 0;
+  for (let i = 0; i < n; i += 4, k++) { const j = 4 * i; hist[(77 * d[j] + 150 * d[j + 1] + 29 * d[j + 2] + 128) >> 8]++; m[0] += d[j]; m[1] += d[j + 1]; m[2] += d[j + 2]; }
+  const q = f => { const t = f * (k - 1); let c = 0; for (let v = 0; v < 256; v++) { c += hist[v]; if (c > t) return v; } return 255; };
+  return { grey_q01_q50_q99: [q(0.01), q(0.5), q(0.99)], mean_rgb: m.map(v => Math.round(v / Math.max(1, k))) };
 }
 /* each event names the step that runs next (the event comes before it); the bar creeps towards the next step's share on the
    compositor (transform), so it moves even while the detector blocks the page; the number is always the real fraction */
@@ -4490,7 +4525,7 @@ function busyPause(ev) {
 async function readPhoto(meta, blob, opts = {}) {
   const want = state.photoDir || 'auto';
   const B = { meta, url: null, W: 0, H: 0, ev: { stage: 'start', fraction: 0 }, cand: [], bands: [], quads: [], signs: [], found: 0, log: [],
-              ctrl: typeof AbortController !== 'undefined' ? new AbortController() : null, F: opts.F || null, prev: opts.prev || null };
+              ctrl: typeof AbortController !== 'undefined' ? new AbortController() : null, F: opts.F || null, prev: opts.prev || null, t0: performance.now() };
   Object.assign(state, { scan: null, frame: null, scanErr: null, scanBusy: B, readOpen: false, fixId: null, addMode: false, fixOther: null }); renderPhoto();
   await new Promise(r => setTimeout(r, 30));
   try {
@@ -4507,7 +4542,8 @@ async function readPhoto(meta, blob, opts = {}) {
     if (state.scanBusy !== B) return;
     const sc = { id: meta.id, title: meta.title, sub: meta.sub, url, src: [meta, blob], frame, dir: r.direction, dirSel: 'auto', auto: r.direction_auto || null, layout: r.layout,
                  r, W, H, lines: r.lines.length, ms: Math.round(r.stats.total_ms), seg: r.segmenter || 'classic', signs: scanSigns(r, W, H), dels: 0, deleted: new Set(), sel: new Set(), nIns: 0,
-                 grey: ocr.toGrey(img), progress: B.log };
+                 grey: ocr.normaliseGrey(ocr.toGrey(img))[0], progress: B.log,      /* P3 K4: "+ Sign" reads the same normalised grey */
+                 diag: Object.assign({ read: [W, H], ms_total: Math.round(performance.now() - B.t0) }, pc.diag || {}, pixelStats(img), { norm: r.norm || null }, r.diag || {}) };
     if (want !== 'auto') scanReorder(sc, want);
     /* the text of every line is read here (the result shows it at once), line by line with progress */
     const Ls = [...new Set(sc.signs.map(x => x.line))]; B.cols = sc.layout === 'columns'; B.lineN = Ls.length;
@@ -4533,7 +4569,7 @@ async function readPhoto(meta, blob, opts = {}) {
 /* genkenderens fremskridt -> animationen: kandidatfelter (første gennemløb og de mindre udgaver), linjebånd, kvadrater, tegnene, efterhånden
    som de læses (læserækkefølge), og til sidst læsningen. Kun det nye tegnes til (ingen ny opbygning af siden). */
 function busyEvent(B, ev) {
-  B.ev = ev; B.log.push([ev.stage, Math.round(ev.fraction * 1000) / 1000]);
+  B.ev = ev; B.log.push([ev.stage, Math.round(ev.fraction * 1000) / 1000, Math.round(performance.now() - (B.t0 || 0))]);
   if (ev.stage === 'detect' || ev.stage === 'level' || ev.stage === 'peaks') { B.cand = ev.boxes || []; B.maxCand = Math.max(B.maxCand || 0, B.cand.length); }
   if (ev.stage === 'peaks') B.scanY = ev.y;
   if (ev.stage === 'lines' || ev.stage === 'quadrats') { if (ev.bands) B.bands = ev.bands; if (ev.quads) B.quads = ev.quads; }
@@ -5318,7 +5354,26 @@ function helpHTML() {
     '<p><b>Correct.</b> Tap a sign in the text, or a selected sign on the photo: pick one of the five, Other… or Delete. + Sign adds a missing sign where you tap. Undo works for 5 seconds.</p>' +
     '<p><b>Colours.</b> The line under each sign in the text, and its box on the photo: <span class="ckey"><i class="b-ok"></i>green = sure</span>, <span class="ckey"><i class="b-warn"></i>orange = uncertain</span>, <span class="ckey"><i class="b-bad"></i>red = doubtful, probably wrong: check it</span>, <span class="ckey"><i class="b-pick"></i>grey = chosen by you</span>.</p>' +
     '<p><b>Direction.</b> Auto reads the direction from the way the signs face; RTL and LTR override it.</p>' +
-    '<p class="note">Experimental. Printed pages and drawn copies read well; carved walls are harder (on wall photos held out from training it found 87 % of the signs and read 88 % of those right). The photo stays on this device.</p></div>';
+    '<p class="note">Experimental. Printed pages and drawn copies read well; carved walls are harder (on wall photos held out from training it found 87 % of the signs and read 88 % of those right). The photo stays on this device.</p>' +
+    (curScan() && curScan().diag ? '<p class="diagrow"><button type="button" class="secondary" data-act="diagcopy">Copy diagnostics</button> <span class="note">A short technical summary of this reading, to paste into a message to us. Nothing is sent.</span></p>' : '') + '</div>';
+}
+/* P3 K4: "Copy diagnostics": what the phone handed the app and what the app made of it (no photo, no signs' images, no network) */
+function diagJSON(sc) {
+  const L = sc.progress || [], st = {};
+  L.forEach((e, i) => { const nx = L[i + 1]; if (e[2] == null) return; const dt = (nx && nx[2] != null ? nx[2] : (sc.diag.ms_total || e[2])) - e[2]; st[e[0]] = (st[e[0]] || 0) + Math.max(0, dt); });
+  const d = Object.assign({ app: 'hieroglyphs prototype, photo ' + ((OCR && OCR.ENGINE_VER) || '?'), ua: navigator.userAgent, dpr: window.devicePixelRatio || 1 }, sc.diag,
+    { layout: sc.layout, direction: sc.dir, certainty: sc.auto && sc.auto.certainty != null ? Math.round(100 * sc.auto.certainty) / 100 : null, lines: [...new Set(sc.signs.map(x => x.line))].length,
+      signs: sc.signs.length, uncertain: sc.signs.filter(x => x.unc).length, ms_recognise: sc.ms, ms_stages: st });
+  return JSON.stringify(d);
+}
+async function diagCopy() {
+  const sc = curScan(); if (!sc || !sc.diag) return;
+  const text = diagJSON(sc); let ok = false;
+  try { await navigator.clipboard.writeText(text); ok = true; } catch (e) {
+    try { const ta = document.createElement('textarea'); ta.value = text; ta.setAttribute('readonly', ''); ta.style.cssText = 'position:fixed;left:0;top:0;opacity:0'; document.body.appendChild(ta); ta.select(); ok = document.execCommand('copy'); ta.remove(); } catch (e2) { ok = false; }
+  }
+  state.diagText = text; trace('Foto: diagnostik kopieret');
+  toast(ok ? 'Diagnostics copied' : 'Could not copy. Your browser blocked it.');
 }
 function renderPhoto() {
   const el = $('#photo');
@@ -5685,6 +5740,7 @@ document.addEventListener('click', e => {
     case 'frameadj': return frameAdjust();
     case 'selread': return selRead();
     case 'selcopy': return selCopy();
+    case 'diagcopy': return diagCopy();
     case 'selsearch': return selSearch();
     case 'selall': return selSelectAll();
     case 'selclear': return selClear(true);
@@ -5849,7 +5905,7 @@ if (document.fonts && document.fonts.ready) document.fonts.ready.then(remeasure)
 /* F: the corpus model (word pairs from the sentences, DB.LM) is built in small slices while the page is idle, so the first sentence
    search does not have to wait for it (it finishes at once if a search needs it earlier) */
 (function lmIdle() { if (DB.LM.step(1000)) return; if (window.requestIdleCallback) requestIdleCallback(lmIdle, { timeout: 400 }); else setTimeout(lmIdle, 40); })();
-window.__app = { SCANS, PHOTO: { readPhoto, readCancel, framePhoto, frameRead, frameBack, frameAdjust, frameEdge, frameMove, frameScale, frameSetRect, autoFrame, photoCanvas, FRAME, fgeo: () => FG, loadOCR, photoFix, addSignAt, openFix, closeFix, selAll, selRange, selWord, selLine, selClear, selSigns, curSigns, selIdx, quadSpan, lineSpan, scanWords, paintSel, renderPhoto, renderRead, readOf, nearest, curScan, PH, geo: () => PG, scanQuads, scanCtxOf, selCopy, selSearch, otherHits, busy: () => state.scanBusy }, load, restart, renderField, renderRecent, S, state, analyse, D, DB, sortKey, INK, QUADS, quadSVG, canBack, GCODE, CODE, refresh, setMode, setView, setDrawerPane, setOverlay, openLemma, openSentence, openSign, rerender };
+window.__app = { SCANS, PHOTO: { readPhoto, readCancel, framePhoto, frameRead, frameBack, frameAdjust, frameEdge, frameMove, frameScale, frameSetRect, autoFrame, photoCanvas, FRAME, fgeo: () => FG, loadOCR, photoFix, addSignAt, openFix, closeFix, selAll, selRange, selWord, selLine, selClear, selSigns, curSigns, selIdx, quadSpan, lineSpan, scanWords, paintSel, renderPhoto, renderRead, readOf, nearest, curScan, PH, geo: () => PG, scanQuads, scanCtxOf, selCopy, selSearch, otherHits, diagJSON, diagCopy, pixelStats, busy: () => state.scanBusy }, load, restart, renderField, renderRecent, S, state, analyse, D, DB, sortKey, INK, QUADS, quadSVG, canBack, GCODE, CODE, refresh, setMode, setView, setDrawerPane, setOverlay, openLemma, openSentence, openSign, rerender };
 
 }
 boot();
@@ -5939,7 +5995,7 @@ boot();
 </div>
 <script>
 (function () {
-  const LOG = [{"version": "2026-11-11.2", "items": ["In readings from photos a suffix pronoun stays with the verb or noun before it, so mrr=k is one word you can tap.", "A tall sign beside a stack of small signs is more often put in the right order."]}, {"version": "2026-11-11", "title": "A new way to read photos", "items": ["Read from a photo has a new flow: set a frame around the inscription (drag its edges or pinch), watch the app find and read the signs, and the text appears under the photo with transliteration and translation.", "The reading direction is chosen with small buttons: Auto, right to left or left to right.", "A second sign finder, trained on real photos, finds more signs, and an improved reader reads them.", "A wrong sign is corrected on a single card."]}, {"version": "2026-11-07", "title": "Better reading from photos", "items": ["A new sign reader, also trained on real photos, reads the signs in your photos.", "Fixed: on newer phones the dictionary could be downloaded again at every start. It is now kept on the phone in smaller pieces.", "The sample photos have been removed from Read from a photo."]}, {"version": "2026-10-27", "title": "Close-up photos", "items": ["Photos taken up close: a sign finder tuned for large, faint signs.", "Signs written together in a square are recognised as a group and kept together in the reading.", "When a reading is uncertain, the app says so plainly, with a practical tip."]}, {"version": "2026-10-26.3", "title": "Choose the app's look", "items": ["Settings → Appearance: Classic, Egyptian, Modern or Dark & elegant. The three new looks have hieroglyph icons in the tabs."]}, {"version": "2026-10-26.2", "items": ["Fixed: after an update the tabs at the bottom (Dictionary, Search, Saved) could end up below the screen until the app was restarted."]}, {"version": "2026-10-26", "title": "Better reading from photos", "items": ["Before a photo is read you can set a frame around the text, like a document scanner: drag the four corners and the photo is straightened.", "The app finds the reading direction itself from the way the signs face. A third sample photo shows a line read right to left.", "A sign finder for photos of walls and reliefs, and better guesses from which signs usually follow each other in the known texts.", "Correct the reading directly on the photo: choose between five suggestions, delete a sign or insert a lost one."]}, {"version": "2026-10-21", "items": ["The app now opens with a splash screen with its icon while the dictionary is loaded, instead of showing the loading steps."]}, {"version": "2026-10-19", "title": "More English translations", "items": ["45,889 sentences now have an English translation, up from 13,141. The new ones are machine-translated from the German of the source and marked as such.", "The dictionary is downloaded again once (about 71 MB, so Wi-Fi is a good idea)."]}, {"version": "2026-10-12.3", "items": ["The app starts faster: it reads the dictionary on the phone straight away instead of waiting for the internet, and the copy is read up to ten times faster.", "The Check for updates button in Settings is no longer hidden behind the phone's navigation bar."]}, {"version": "2026-10-12.2", "items": ["A clearer start screen while the dictionary downloads and opens, with progress in percent.", "This window now waits until the app is ready."]}, {"version": "2026-10-12", "title": "Read from a photo", "items": ["The camera button now really recognises the signs in a photo, on the phone and without internet. Two example photos are included to try it.", "Better sentence reading: the app chooses words by how they are used in the known texts.", "Words show example sentences, other spellings grouped by form, and where the information comes from, with a link to the source.", "Names show the most important facts (for kings: dynasty and years). \"Did you mean\" suggests a similar sign when nothing is found.", "An updated dictionary. It is downloaded again once (about 66 MB)."]}, {"version": "2026-10-10.3", "items": ["Settings has a Check for updates button, so you can get a new version straight away.", "Fixed: the app again stores itself on the phone, so it opens without internet and updates itself."]}, {"version": "2026-10-10.2", "title": "The whole dictionary", "items": ["The app now uses the full database: 5,364 signs, 31,643 words and 47,087 sentences from 7,405 texts.", "The first start downloads the dictionary once (about 66 MB, so Wi-Fi is a good idea). After that it opens from the copy on your phone, also without internet.", "Signs from Unicode's extended list are now shown with the NewGardiner font."]}, {"version": "2026-10-10", "items": ["After an update, this window shows what has changed."]}, {"version": "2026-10-06", "title": "New version of the app", "items": ["A menu with History, Help and Settings (the button at the top right).", "Recently used signs on the keyboard.", "Hold a finger on what you have written to magnify it and move the cursor.", "Sort menus in the Dictionary and in Saved.", "The app now updates itself when a new version is published."]}];
+  const LOG = [{"version": "2026-11-30", "title": "Better reading from photos", "items": ["Thin and elongated signs are found better in photos taken up close; large signs keep the previous sign finder.", "A sign the frame has cut off, such as a figure's head, is read again with a little more of the photo around it.", "Photos with weak contrast are evened out before the signs are read.", "A tall sign beside a stack of small signs, such as an ankh, is put in the right order.", "\"Copy diagnostics\" copies what the app made of a photo, to help when a reading goes wrong. The photo itself is not included."]}, {"version": "2026-11-11.2", "items": ["In readings from photos a suffix pronoun stays with the verb or noun before it, so mrr=k is one word you can tap.", "A tall sign beside a stack of small signs is more often put in the right order."]}, {"version": "2026-11-11", "title": "A new way to read photos", "items": ["Read from a photo has a new flow: set a frame around the inscription (drag its edges or pinch), watch the app find and read the signs, and the text appears under the photo with transliteration and translation.", "The reading direction is chosen with small buttons: Auto, right to left or left to right.", "A second sign finder, trained on real photos, finds more signs, and an improved reader reads them.", "A wrong sign is corrected on a single card."]}, {"version": "2026-11-07", "title": "Better reading from photos", "items": ["A new sign reader, also trained on real photos, reads the signs in your photos.", "Fixed: on newer phones the dictionary could be downloaded again at every start. It is now kept on the phone in smaller pieces.", "The sample photos have been removed from Read from a photo."]}, {"version": "2026-10-27", "title": "Close-up photos", "items": ["Photos taken up close: a sign finder tuned for large, faint signs.", "Signs written together in a square are recognised as a group and kept together in the reading.", "When a reading is uncertain, the app says so plainly, with a practical tip."]}, {"version": "2026-10-26.3", "title": "Choose the app's look", "items": ["Settings → Appearance: Classic, Egyptian, Modern or Dark & elegant. The three new looks have hieroglyph icons in the tabs."]}, {"version": "2026-10-26.2", "items": ["Fixed: after an update the tabs at the bottom (Dictionary, Search, Saved) could end up below the screen until the app was restarted."]}, {"version": "2026-10-26", "title": "Better reading from photos", "items": ["Before a photo is read you can set a frame around the text, like a document scanner: drag the four corners and the photo is straightened.", "The app finds the reading direction itself from the way the signs face. A third sample photo shows a line read right to left.", "A sign finder for photos of walls and reliefs, and better guesses from which signs usually follow each other in the known texts.", "Correct the reading directly on the photo: choose between five suggestions, delete a sign or insert a lost one."]}, {"version": "2026-10-21", "items": ["The app now opens with a splash screen with its icon while the dictionary is loaded, instead of showing the loading steps."]}, {"version": "2026-10-19", "title": "More English translations", "items": ["45,889 sentences now have an English translation, up from 13,141. The new ones are machine-translated from the German of the source and marked as such.", "The dictionary is downloaded again once (about 71 MB, so Wi-Fi is a good idea)."]}, {"version": "2026-10-12.3", "items": ["The app starts faster: it reads the dictionary on the phone straight away instead of waiting for the internet, and the copy is read up to ten times faster.", "The Check for updates button in Settings is no longer hidden behind the phone's navigation bar."]}, {"version": "2026-10-12.2", "items": ["A clearer start screen while the dictionary downloads and opens, with progress in percent.", "This window now waits until the app is ready."]}, {"version": "2026-10-12", "title": "Read from a photo", "items": ["The camera button now really recognises the signs in a photo, on the phone and without internet. Two example photos are included to try it.", "Better sentence reading: the app chooses words by how they are used in the known texts.", "Words show example sentences, other spellings grouped by form, and where the information comes from, with a link to the source.", "Names show the most important facts (for kings: dynasty and years). \"Did you mean\" suggests a similar sign when nothing is found.", "An updated dictionary. It is downloaded again once (about 66 MB)."]}, {"version": "2026-10-10.3", "items": ["Settings has a Check for updates button, so you can get a new version straight away.", "Fixed: the app again stores itself on the phone, so it opens without internet and updates itself."]}, {"version": "2026-10-10.2", "title": "The whole dictionary", "items": ["The app now uses the full database: 5,364 signs, 31,643 words and 47,087 sentences from 7,405 texts.", "The first start downloads the dictionary once (about 66 MB, so Wi-Fi is a good idea). After that it opens from the copy on your phone, also without internet.", "Signs from Unicode's extended list are now shown with the NewGardiner font."]}, {"version": "2026-10-10", "items": ["After an update, this window shows what has changed."]}, {"version": "2026-10-06", "title": "New version of the app", "items": ["A menu with History, Help and Settings (the button at the top right).", "Recently used signs on the keyboard.", "Hold a finger on what you have written to magnify it and move the cursor.", "Sort menus in the Dictionary and in Saved.", "The app now updates itself when a new version is published."]}];
   const SEEN = 'hiero-news-seen', STORE = 'hiero-proto-v1';
   if (!LOG.length) return;
   const latest = LOG[0].version;
@@ -5971,7 +6027,7 @@ boot();
 </style>
 <script>
 (function () {
-  const VERSION = "2026-11-11.2";
+  const VERSION = "2026-11-30";
   const host = document.getElementById('settings');
   if (!host) return;
   const label = v => { const d = new Date(String(v).slice(0, 10) + 'T12:00:00'); return isNaN(d) ? v : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' }); };
