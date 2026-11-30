@@ -1,5 +1,16 @@
 [
   {
+    "version": "2026-11-30",
+    "title": "Better reading from photos",
+    "items": [
+      "Thin and elongated signs are found better in photos taken up close; large signs keep the previous sign finder.",
+      "A sign the frame has cut off, such as a figure's head, is read again with a little more of the photo around it.",
+      "Photos with weak contrast are evened out before the signs are read.",
+      "A tall sign beside a stack of small signs, such as an ankh, is put in the right order.",
+      "\"Copy diagnostics\" copies what the app made of a photo, to help when a reading goes wrong. The photo itself is not included."
+    ]
+  },
+  {
     "version": "2026-11-11.2",
     "items": [
       "In readings from photos a suffix pronoun stays with the verb or noun before it, so mrr=k is one word you can tap.",

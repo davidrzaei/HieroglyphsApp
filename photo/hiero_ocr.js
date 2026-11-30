@@ -71,6 +71,29 @@ function cmpTuple(a, b) {           // Python tuple order
 }
 
 // ------------------------------------------------------------------ pixels
+// P3 K4 (= segment.normalise_grey): the grey levels at the n_lo / n_hi quantiles are mapped to a span of min(255, n_target, n_gmax x their
+// distance) centred in 0..255 by an integer LUT, before anything reads the photo; skipped below n_min (blank) or from n_apply on
+export const ENGINE_VER = 'P3 M (2026-11-23)';
+export const NORM_PARAMS = Object.freeze({ n_on: 1, n_lo: 0.01, n_hi: 0.99, n_min: 8, n_apply: 65, n_gmax: 4, n_target: 100 });
+export function normaliseGrey(grey, params) {
+  const q = Object.assign({}, NORM_PARAMS);
+  for (const k of Object.keys(params || {})) if (k in NORM_PARAMS) q[k] = params[k];
+  if (!q.n_on) return [grey, null];
+  const h = new Float64Array(256), d = grey.d, N = d.length;
+  for (let i = 0; i < N; i++) h[d[i]]++;
+  const klo = Math.floor(q.n_lo * (N - 1)), khi = Math.floor(q.n_hi * (N - 1));
+  let c = 0, lo = -1, hi = -1;
+  for (let v = 0; v < 256; v++) { c += h[v]; if (lo < 0 && c > klo) lo = v; if (hi < 0 && c > khi) { hi = v; break; } }
+  const span = hi - lo;
+  if (span < q.n_min || span >= q.n_apply) return [grey, { lo, hi, span, applied: 0 }];
+  const num = Math.min(255, Math.trunc(q.n_target), Math.trunc(q.n_gmax * span));      // the new span
+  if (num <= span) return [grey, { lo, hi, span, applied: 0 }];
+  const t0 = Math.floor((255 - num) / 2), lut = new Uint8Array(256);
+  for (let v = 0; v < 256; v++) lut[v] = Math.max(0, Math.min(255, t0 + Math.floor((2 * (v - lo) * num + span) / (2 * span))));
+  const out = new Uint8Array(N);
+  for (let i = 0; i < N; i++) out[i] = lut[d[i]];
+  return [{ w: grey.w, h: grey.h, d: out }, { lo, hi, span, applied: 1 }];
+}
 export function toGrey(img) {
   const { width: W, height: H, data } = img;
   const n = W * H, g = new Uint8Array(n);
@@ -435,14 +458,50 @@ function cutParts(idx, boxes, useY, tol) {
   }
   return [parts, gap];
 }
+// P3 M (= segment.tall_split): a tall narrow sign beside a stack of >= 2 signs whose boxes overlap it (the ankh beside N35
+// over Aa1, R4 beside its foot); the other signs are BESIDE it (centre outside its x-range, one side, >= TALL_SIDE_OV of
+// their height within its height) or UNDER it (x-overlap >= TALL_UNDER_OV x its width, below its centre, the beside signs'
+// centres and its bottom) -> [false, [stack, [T]] left to right] | [true, [[T, ...stack], under]] | null
+const TALL_ASP = 1.5, TALL_SIDE_OV = 0.5, TALL_UNDER_OV = 0.5;
+function tallSplit(idx, boxes) {
+  const cx = (b) => (b[0] + b[2]) / 2.0, cy = (b) => (b[1] + b[3]) / 2.0;
+  const cand = idx.slice().sort((i, j) => ((boxes[j][3] - boxes[j][1]) - (boxes[i][3] - boxes[i][1])) || (i - j));
+  for (const t of cand) {
+    const T = boxes[t], tw = T[2] - T[0], th = T[3] - T[1];
+    if (tw <= 0 || th < TALL_ASP * tw) continue;
+    const side = [], under = []; let ok = true;
+    for (const i of idx) {
+      if (i === t) continue;
+      const b = boxes[i], h = Math.max(b[3] - b[1], 1e-9);
+      const xo = Math.min(b[2], T[2]) - Math.max(b[0], T[0]), yo = Math.min(b[3], T[3]) - Math.max(b[1], T[1]);
+      if (xo >= TALL_UNDER_OV * tw && cy(b) > cy(T) && b[3] > T[3]) under.push(i);
+      else if ((cx(b) <= T[0] || cx(b) >= T[2]) && yo >= TALL_SIDE_OV * h) side.push(i);
+      else { ok = false; break; }
+    }
+    if (!ok || side.length < 2) continue;
+    const left = side.map((i) => cx(boxes[i]) <= T[0]);
+    if (left.some((v) => v) && !left.every((v) => v)) continue;
+    if (under.length && Math.min(...under.map((i) => cy(boxes[i]))) <= Math.max(...side.map((i) => cy(boxes[i])))) continue;
+    if (under.length) return [true, [[t, ...side], under]];
+    return [false, left[0] ? [side, [t]] : [[t], side]];
+  }
+  return null;
+}
 // P3 K3 (= segment.choose_cut): the preferred axis unless its parts overlap and the other axis cuts more cleanly
-// (a tall sign beside a stack whose top sign ends a little below the tall sign's top is side by side: U6 beside r:r)
+// (a tall sign beside a stack whose top sign ends a little below the tall sign's top is side by side: U6 beside r:r);
+// P3 M: when neither axis cuts cleanly, a tall sign beside a stack (tallSplit) is cut beside it
 function chooseCut(idx, boxes, preferY, tol) {
   const first = !!preferY, [pa, ga] = cutParts(idx, boxes, first, tol);
   if (pa.length > 1 && ga >= 0) return [first, pa];
   const [pb, gb] = cutParts(idx, boxes, !first, tol);
-  if (pa.length > 1) return pb.length > 1 && gb > ga ? [!first, pb] : [first, pa];
-  return pb.length > 1 ? [!first, pb] : [null, null];
+  let res;
+  if (pa.length > 1) res = pb.length > 1 && gb > ga ? [!first, pb, gb] : [first, pa, ga];
+  else res = pb.length > 1 ? [!first, pb, gb] : [null, null, null];
+  if ((res[1] === null || res[2] < 0) && idx.length >= 3) {
+    const ts = tallSplit(idx, boxes);
+    if (ts) return ts;
+  }
+  return [res[0], res[1]];
 }
 export function xyCut(idx, boxes, direction, preferY, tol, depth = 0) {
   if (idx.length <= 1 || depth > 8) return idx.slice();
@@ -957,13 +1016,24 @@ export function reorder(r, direction, source = 'user') {
 let DETECTOR = null;
 export const DET_PARAMS = Object.freeze({ det_side: 640, det_thr: 0.40, det_nms: 0.6, det_min_px: 3, det_floor: 0.2, det_gate: 30,
                                          det_merge: 6, pl_wide: 1.2, pl_min: 0.4, pl_gain: -9.0, pl_count: 1,   // P3 C1: det_merge, pl_*
-                                         det_levels: [640, 320, 224, 160], det_pyr_gate: 30, det_lvl_floor: 0.3, det_cls_floor: 0.5, det_lvl_thr: 0.3 });  // P3 F
+                                         det_levels: [640, 320, 224, 160], det_pyr_gate: 30, det_lvl_floor: 0.3, det_cls_floor: 0.5, det_lvl_thr: 0.3,  // P3 F
+                                         det_repad: 0.08, det_rp_floor: 0.4, det_rp_ov: 0.3, det_rp_acc: 0, det_rp_edge: 1, det_rp_asp: 2.0, det_rp_below: 640 });  // P3 L: padded re-read
 // P3 F (close-ups): det_levels = the detector pyramid (det_side values; the first pass is det_side), run when the first
 // pass found <= det_pyr_gate signs: the detector was trained on signs of 12-140 px at its input, so large signs (a
 // close-up) are only found whole at a smaller det_side. The smaller levels use the close-up detector (loadCloseDetector:
 // the same net fine-tuned on close-ups, det_close.json/.bin; without it the main one) with the threshold det_lvl_thr.
 // The level with the largest sum(conf - det_lvl_floor) is kept (the first pass wins ties); when the pyramid ran, the
 // classical result is compared with it on sum(conf - det_cls_floor) instead of the usual selection score.
+// P3 L: the big-sign step's coarse passes keep the v78 close-up detector (det_big.json/.bin, = K2's det_close) when it is loaded;
+// the pyramid levels use the retrained det_close (thin signs). Without det_big the big-sign step uses det_close (as before).
+let DETECTOR_BIG = null;
+export async function loadBigDetector(src) {
+  const { meta, bin } = await readModelFiles(src);
+  const { T, bytes } = parseTensors(meta, bin);
+  const ops = meta.ops.map((o) => Object.assign({}, o, o.op === 'conv' ? { W: T[o.name + '.weight'], B: T[o.name + '.bias'] } : {}));
+  DETECTOR_BIG = { meta, ops, bytes, decode: meta.decode || {} };
+  return DETECTOR_BIG;
+}
 let DETECTOR_CLOSE = null;
 export async function loadCloseDetector(src) {
   const { meta, bin } = await readModelFiles(src);
@@ -1343,6 +1413,27 @@ export function segmentDet(img, opts = {}) {
       if (!tc.has(k)) tc.set(k, opts.classifyTop(prepCrop(g0, [b[0], b[1], b[2], b[3]], p.crop_pad)));
       return tc.get(k);
     };
+  }
+  if (score && p.det_floor > 0 && p.det_repad > 0 && p.det_side < p.det_rp_below) {
+    // P3 L: on the pyramid levels (det_close), a box the classifier rejects (below det_rp_floor / det_floor) is re-read padded by
+    // det_repad of its width / height on each side (a box that cut off part of a large sign, e.g. a figure's head); the padded box
+    // replaces it when it reads higher, clears det_floor and overlaps no other readable box by >= det_rp_ov of the smaller
+    const r = p.det_repad, rf = Math.max(p.det_floor, p.det_rp_floor), W0 = g0.w, H0 = g0.h;
+    for (let k = 0; k < boxes.length; k++) {
+      const b = boxes[k];
+      if (score(b) >= rf) continue;
+      const w = b[2] - b[0], h = b[3] - b[1];
+      if (p.det_rp_asp && Math.max(w, h) > p.det_rp_asp * Math.max(1, Math.min(w, h))) continue;   // compact boxes only
+      const pb = [Math.max(0, Math.floor(b[0] - r * w + 0.5)), Math.max(0, Math.floor(b[1] - r * h + 0.5)),
+                  Math.min(W0, Math.floor(b[2] + r * w + 0.5)), Math.min(H0, Math.floor(b[3] + r * h + 0.5))];
+      if (p.det_rp_edge && (b[0] - r * w < 0 || b[1] - r * h < 0 || b[2] + r * w > W0 || b[3] + r * h > H0)) continue;   // runs off the photo
+      if (score(pb) >= (p.det_rp_acc ? rf : p.det_floor) && score(pb) > score(b)) {
+        const ok = boxes.every((o) => o === b || score(o) < p.det_floor ||
+          Math.max(0, Math.min(pb[2], o[2]) - Math.max(pb[0], o[0])) * Math.max(0, Math.min(pb[3], o[3]) - Math.max(pb[1], o[1]))
+            < p.det_rp_ov * Math.min(bw(pb) * bh(pb), bw(o) * bh(o)));
+        if (ok) boxes[k] = [pb[0], pb[1], pb[2], pb[3], bw(pb) * bh(pb), b[5]];
+      }
+    }
   }
   const kept = score && p.det_floor > 0 ? boxes.filter((b) => score(b) >= p.det_floor) : boxes;   // unreadable = texture
   const res = orderDetBoxes(kept, f, direction, opts.layout || 'auto', p, score, top);
@@ -2465,7 +2556,7 @@ function* recogniseSteps(imageData, opts = {}) {
   const det = opts.detector === undefined ? DETECTOR : opts.detector;
   const closeDet = opts.detectorClose === undefined ? DETECTOR_CLOSE : opts.detectorClose;      // P3 F
   const mode = det ? (opts.segmenter || 'auto') : 'classic';
-  const grey = imageData.d ? imageData : toGrey(imageData);
+  const [grey, normInfo] = normaliseGrey(imageData.d ? imageData : toGrey(imageData), opts.params);      // P3 K4
   yield emit('start', 0.02, { width: grey.w, height: grey.h });
   const sopts = { direction, layout: opts.layout, params: opts.params, classify: (crop) => cls(crop).prob[0], detector: det,
                   classifyTop: (crop) => { const r = cls(crop); return [r.idx[0], r.prob[0]]; } };
@@ -2548,7 +2639,8 @@ function* recogniseSteps(imageData, opts = {}) {
       const work = seg.work || bigWork, nT = BIG_PARAMS.b_sides.length * (BIG_PARAMS.b_dets === 2 ? 2 : 1);
       let kT = 0;
       yield emit('large', 0.6);
-      const nb2 = yield* bigSigns(seg, work, bigU, direction, hp, [closeDet, det],
+      const bigDet = opts.detectorBig === undefined ? (DETECTOR_BIG || closeDet) : (opts.detectorBig || closeDet);   // P3 L
+      const nb2 = yield* bigSigns(seg, work, bigU, direction, hp, [bigDet, det],
         (bx) => sopts.classifyTop(prepCrop(work, bx, hp.crop_pad)), () => emit('large', 0.6 + 0.05 * (++kT) / nT));
       if (nb2) scores.big = nb2;
     }
@@ -2577,6 +2669,9 @@ function* recogniseSteps(imageData, opts = {}) {
                 segmenter: seg.segmenter === 'quad' ? 'quad' : (seg.polarity === 'detector' ? 'detector' : 'classic'), segmenter_mode: mode, segmenter_scores: scores,
                 stats: { cnn_crops: nCnn, cnn_ms: msCnn, det_ms: seg.det_ms != null ? seg.det_ms : null } };
   if (seg.h) res.quadrats = seg.h;                             // P3 H: the lines' quadrats come from the quadrat stage
+  res.norm = normInfo;                                          // P3 K4: the grey normalisation (diagnostics)
+  res.diag = { U: bigU > 0 ? Math.round(bigU * (seg.factor || 1)) : null, path: scores && scores.gate ? 'wall' : (seg.segmenter === 'quad' ? 'quad' : (scores && scores.levels ? 'normal' : res.segmenter)),
+               work: seg.work ? [seg.work.w, seg.work.h] : null, factor: seg.factor || 1 };
   if (auto) {
     yield emit('direction', 0.96, { found: nRead });
     const tf = now();
